@@ -25,6 +25,7 @@ def log_exception(ex):
         f"{''.join(traceback.format_exception(type(ex), ex, ex.__traceback__))}"
     )
 
+
 class IntroSkipData:
     def __init__(self, media_id, media_type):
         self.media_id: int = media_id
@@ -47,7 +48,7 @@ class IntroSkipData:
         return NotImplemented
 
 class JellyfinHack:
-    __jellyfin_db_url = None
+    _jellyfin_db_url = None
     _jellyfin_server = None
     _jellyfin_apikey = None
 
@@ -58,7 +59,7 @@ class JellyfinHack:
         _jellyfin_server = jf_servers["Servers"][0]["address"]
         del jf_servers
 
-    if not __jellyfin_db_url:
+    if not _jellyfin_db_url:
         db_path = None
         obj_map = None
         try:
@@ -70,7 +71,7 @@ class JellyfinHack:
 
         if not db_path:
             db_path = "special://database/jellyfin.db"
-        __jellyfin_db_url = f"file:{urllib.parse.quote(xbmcvfs.translatePath(db_path))}?mode=ro"
+        _jellyfin_db_url = f"file:{urllib.parse.quote(xbmcvfs.translatePath(db_path))}?mode=ro"
 
         del db_path; del obj_map
 
@@ -92,17 +93,17 @@ class JellyfinHack:
     @staticmethod
     def _get_jf_item_id_from_kodi_id(kodi_id, media_type):
         if kodi_id and media_type:
-            with sqlite3.connect(JellyfinHack.__jellyfin_db_url, uri=True) as conn:
-                try:
-                    if (cursor := conn.cursor()) and cursor.execute("SELECT jellyfin_id FROM jellyfin WHERE kodi_id = ? AND media_type = ?", (kodi_id, media_type,)):
-                        if row := cursor.fetchone():
-                            return row[0]
-                finally:
-                    if cursor:
+            conn = sqlite3.connect(JellyfinHack._jellyfin_db_url, uri=True)
+            try:
+                if (cursor := conn.cursor()):
+                    try:
+                        if cursor.execute("SELECT jellyfin_id FROM jellyfin WHERE kodi_id = ? AND media_type = ?", (kodi_id, media_type,)):
+                            if row := cursor.fetchone():
+                                return row[0]
+                    finally:
                         cursor.close()
-
-        return None
-
+            finally:
+                conn.close()
 
 class IntroSkipperService(threading.Thread):
     def __init__(self):
@@ -125,43 +126,56 @@ class IntroSkipperService(threading.Thread):
                     self._pause()
                     continue
 
-            if not intro_skip_data._has_retrieved:
-                player = xbmc.Player()
-                try:
-                    if player.isPlayingVideo():
-                        start_secs, end_secs = JellyfinHack.get_intro_start_and_end_seconds(intro_skip_data.media_id, intro_skip_data.media_type)
-                        end_secs -= 1.0 # subjectively good change
-                        if end_secs > 1.0:
-                            start_secs += 1.0 # subjectively good change
-                            intro_skip_data.start_secs = start_secs
-                            intro_skip_data.end_secs = end_secs
-                            intro_skip_data._has_retrieved = True
-                except Exception as e:
-                    log_exception(e)
+            try:
+                if not intro_skip_data._has_retrieved:
+                    player = xbmc.Player()
+                    try:
+                        if player.isPlayingVideo():
+                            start_secs, end_secs = JellyfinHack.get_intro_start_and_end_seconds(intro_skip_data.media_id, intro_skip_data.media_type)
+                            end_secs -= 1.0 # subjectively good change
+                            if end_secs > 1.0:
+                                start_secs += 1.0 # subjectively good change
+                                intro_skip_data.start_secs = start_secs
+                                intro_skip_data.end_secs = end_secs
+                                intro_skip_data._has_retrieved = True
+                    except Exception as e:
+                        log_exception(e)
 
-                with self.lock_recv_data:
-                    if intro_skip_data != self.intro_skip_data:
-                        continue
+                    with self.lock_recv_data:
+                        if intro_skip_data != self.intro_skip_data:
+                            continue
 
-                    if intro_skip_data._has_retrieved:
-                        self.intro_skip_data = intro_skip_data
+                        if intro_skip_data._has_retrieved:
+                            self.intro_skip_data = intro_skip_data
+                        else:
+                            self.intro_skip_data = None # XXX:
+                            continue
+
+                if not player.isPlayingVideo():
+                    with self.lock_recv_data:
+                        if intro_skip_data is self.intro_skip_data:
+                            self.intro_skip_data = None
+                    continue
+
+                curr_secs = player.getTime()
+                if intro_skip_data.start_secs <= curr_secs < intro_skip_data.end_secs:
+                    video_info = player.getVideoInfoTag()
+                    if video_info.getDbId() == intro_skip_data.media_id and video_info.getMediaType() == intro_skip_data.media_type:
+                        time.sleep(1) # subjectively good change
+                        player.seekTime(intro_skip_data.end_secs + 0.01)
+                        duration = intro_skip_data.end_secs - intro_skip_data.start_secs
+                        xbmcgui.Dialog().notification(ADDON_NAME, f"{duration:.0f} seconds of introduction skipped", ADDON_ICON, time=3000, sound=False)
+                        curr_secs = player.getTime()
                     else:
-                        self.intro_skip_data = None # XXX:
-                        continue
+                        curr_secs = intro_skip_data.end_secs + 1.0
 
-            curr_secs = player.getTime()
-            if intro_skip_data.start_secs <= curr_secs < intro_skip_data.end_secs:
-                video_info = player.getVideoInfoTag()
-                if video_info.getDbId() == intro_skip_data.media_id and video_info.getMediaType() == intro_skip_data.media_type:
-                    time.sleep(1) # subjectively good change
-                    player.seekTime(intro_skip_data.end_secs + 0.01)
-                    duration = intro_skip_data.end_secs - intro_skip_data.start_secs
-                    xbmcgui.Dialog().notification(ADDON_NAME, f"{duration:.0f} seconds of introduction skipped", ADDON_ICON, time=3000, sound=False)
-                    curr_secs = player.getTime()
-                else:
-                    curr_secs = intro_skip_data.end_secs + 1.0
+                if curr_secs >= intro_skip_data.end_secs:
+                    with self.lock_recv_data:
+                        if intro_skip_data is self.intro_skip_data:
+                            self.intro_skip_data = None
 
-            if curr_secs >= intro_skip_data.end_secs:
+            except Exception as e:
+                log_exception(e)
                 with self.lock_recv_data:
                     if intro_skip_data is self.intro_skip_data:
                         self.intro_skip_data = None
@@ -250,6 +264,7 @@ class SkipPlayer(xbmc.Player):
 
     def onPlayBackError(self):
         self.end()
+
 
 class SkipMonitor(xbmc.Monitor):
     def __init__(self):
