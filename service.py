@@ -86,7 +86,7 @@ class JellyfinHack:
             "Authorization": f"MediaBrowser Token=\"{JellyfinHack._jellyfin_apikey}\"",
             "Connection": "close",
         })
-        with urllib.request.urlopen(req, timeout=5) as response:
+        with urllib.request.urlopen(req, timeout=2) as response:
             intro = json.load(response)["Items"][0]
             return intro["StartTicks"] / 10000000, intro["EndTicks"] / 10000000
 
@@ -108,23 +108,26 @@ class JellyfinHack:
 class IntroSkipperService(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
-        self.exit = False
         self.intro_skip_data = None
+        self.exit = threading.Event()
         self.event_run = threading.Event()
         self.lock_recv_data = threading.Lock()
         self.start()
 
     def run(self):
         while self.event_run.wait():
-            if self.exit:
+            if self.exit.is_set():
                 return
 
             with self.lock_recv_data:
                 intro_skip_data = self.intro_skip_data
 
                 if intro_skip_data is None:
-                    self._pause()
-                    continue
+                    if not self.exit.is_set():
+                        self.event_run.clear() # pause
+                        continue
+                    else:
+                        return
 
             try:
                 if not intro_skip_data._has_retrieved:
@@ -161,7 +164,8 @@ class IntroSkipperService(threading.Thread):
                 if intro_skip_data.start_secs <= curr_secs < intro_skip_data.end_secs:
                     video_info = player.getVideoInfoTag()
                     if video_info.getDbId() == intro_skip_data.media_id and video_info.getMediaType() == intro_skip_data.media_type:
-                        time.sleep(1) # subjectively good change
+                        if self.exit.wait(1): # subjectively good change
+                            return
                         player.seekTime(intro_skip_data.end_secs + 0.01)
                         duration = intro_skip_data.end_secs - intro_skip_data.start_secs
                         xbmcgui.Dialog().notification(ADDON_NAME, f"{duration:.0f} seconds of introduction skipped", ADDON_ICON, time=3000, sound=False)
@@ -180,7 +184,8 @@ class IntroSkipperService(threading.Thread):
                     if intro_skip_data is self.intro_skip_data:
                         self.intro_skip_data = None
 
-            xbmc.sleep(2000) # I tried a timer-based approach in my Jellyskip fork and didn't quite get it right...
+            if self.exit.wait(2): # I tried a timer-based approach in my Jellyskip fork and didn't quite get it right...
+                return
 
     def set_media_info(self, media_id, media_type):
         with self.lock_recv_data:
@@ -193,12 +198,10 @@ class IntroSkipperService(threading.Thread):
         self.event_run.set()
 
     def stop(self):
-        self.exit = True
-        self.event_run.set()
-
-    def _pause(self):
-        if not self.exit:
-            self.event_run.clear()
+        self.exit.set()
+        with self.lock_recv_data:
+            self.event_run.set()
+        self.join(timeout=2)
 
 
 class SkipPlayer(xbmc.Player):
@@ -217,7 +220,9 @@ class SkipPlayer(xbmc.Player):
 
     def end(self):
         self.notification_sent = False
-        self.service.set_media_info(None, None)
+        service = self.service
+        if service is not None:
+            service.set_media_info(None, None)
 
     def _set_media_info(self, video_info, media_id, media_type):
         if media_type == "episode":
@@ -228,7 +233,9 @@ class SkipPlayer(xbmc.Player):
         else:
             media_type = None
 
-        self.service.set_media_info(media_id, media_type)
+        service = self.service
+        if service is not None:
+            self.service.set_media_info(media_id, media_type)
 
     def onPlayBackStarted(self):
         self.end()
