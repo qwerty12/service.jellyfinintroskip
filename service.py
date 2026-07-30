@@ -3,10 +3,8 @@ import xbmcaddon
 import xbmcvfs
 import xbmcgui
 
-import time
 import threading
 import traceback
-import logging
 import json
 import urllib.parse
 import urllib.request
@@ -17,24 +15,25 @@ ADDON_NAME = xbmcaddon.Addon().getAddonInfo("name")
 ADDON_ICON = xbmcaddon.Addon().getAddonInfo("icon")
 
 
-def log_exception(ex):
-    logging.error(
-        f"EXCEPTION Thrown in Python callback/script (execution continues):\n"
+def log_exception(ex: BaseException):
+    xbmc.log(
+         "EXCEPTION Thrown in Python callback/script (execution continues):\n"
         f"Error Type: {type(ex)!r}\n"
         f"Error Contents: {ex.args[0] if len(ex.args) == 1 else ex.args if ex.args else str(ex)}\n"
-        f"{''.join(traceback.format_exception(type(ex), ex, ex.__traceback__))}"
+        f"{''.join(traceback.format_exception(type(ex), ex, ex.__traceback__))}",
+        level=xbmc.LOGERROR
     )
 
 
 class IntroSkipData:
-    def __init__(self, media_id, media_type):
+    def __init__(self, media_id: int, media_type: str):
         self.media_id: int = media_id
         self.media_type: str = media_type
         self.start_secs: float = None
         self.end_secs: float = None
         self._has_retrieved: bool = False
 
-    def __eq__(self, other):
+    def __eq__(self, other: object):
         if self is other:
             return True
 
@@ -48,9 +47,9 @@ class IntroSkipData:
         return NotImplemented
 
 class JellyfinHack:
-    _jellyfin_db_url = None
-    _jellyfin_server = None
-    _jellyfin_apikey = None
+    _jellyfin_db_url: str = None
+    _jellyfin_server: str = None
+    _jellyfin_apikey: str = None
 
     if not _jellyfin_server:
         with open(xbmcvfs.translatePath("special://profile/addon_data/plugin.video.jellyfin/data.json")) as f:
@@ -76,7 +75,7 @@ class JellyfinHack:
         del db_path; del obj_map
 
     @staticmethod
-    def get_intro_start_and_end_seconds(kodi_id, media_type):
+    def get_intro_start_and_end_seconds(kodi_id: int, media_type: str):# -> tuple[float, float]:
         jellyfin_itemid = JellyfinHack._get_jf_item_id_from_kodi_id(kodi_id, media_type)
         if not jellyfin_itemid:
             raise Exception(f"Could not find Jellyfin ItemID for {kodi_id}, {media_type}")
@@ -91,19 +90,24 @@ class JellyfinHack:
             return intro["StartTicks"] / 10000000, intro["EndTicks"] / 10000000
 
     @staticmethod
-    def _get_jf_item_id_from_kodi_id(kodi_id, media_type):
-        if kodi_id and media_type:
-            conn = sqlite3.connect(JellyfinHack._jellyfin_db_url, uri=True)
+    def _get_jf_item_id_from_kodi_id(kodi_id: int, media_type: str):# -> str | None:
+        if not kodi_id or not media_type:
+            return
+
+        conn = sqlite3.connect(JellyfinHack._jellyfin_db_url, uri=True)
+        try:
+            if not (cursor := conn.cursor()):
+                return
+
             try:
-                if (cursor := conn.cursor()):
-                    try:
-                        if cursor.execute("SELECT jellyfin_id FROM jellyfin WHERE kodi_id = ? AND media_type = ?", (kodi_id, media_type,)):
-                            if row := cursor.fetchone():
-                                return row[0]
-                    finally:
-                        cursor.close()
+                if cursor.execute("SELECT jellyfin_id FROM jellyfin WHERE kodi_id = ? AND media_type = ?", (kodi_id, media_type,)):
+                    if row := cursor.fetchone():
+                        return row[0]
             finally:
-                conn.close()
+                cursor.close()
+        finally:
+            conn.close()
+
 
 class IntroSkipperService(threading.Thread):
     def __init__(self):
@@ -184,7 +188,7 @@ class IntroSkipperService(threading.Thread):
                     if intro_skip_data is self.intro_skip_data:
                         self.intro_skip_data = None
 
-            if self.exit.wait(2): # I tried a timer-based approach in my Jellyskip fork and didn't quite get it right...
+            if self.exit.wait(2):
                 return
 
     def set_media_info(self, media_id, media_type):
@@ -215,16 +219,21 @@ class SkipPlayer(xbmc.Player):
 
     def cleanup(self):
         if self.service:
-            self.service.stop()
+            service = self.service
             self.service = None
+            service.stop()
 
-    def end(self):
+    def _end(self):
         self.notification_sent = False
         service = self.service
         if service is not None:
             service.set_media_info(None, None)
 
     def _set_media_info(self, video_info, media_id, media_type):
+        service = self.service
+        if service is None:
+            return
+
         if media_type == "episode":
             ep = video_info.getEpisode()
             # sometimes, intros change every season. sometimes, s01e01 doesn't have an intro
@@ -233,12 +242,10 @@ class SkipPlayer(xbmc.Player):
         else:
             media_type = None
 
-        service = self.service
-        if service is not None:
-            self.service.set_media_info(media_id, media_type)
+        service.set_media_info(media_id, media_type)
 
     def onPlayBackStarted(self):
-        self.end()
+        self._end()
 
     # def _on_initial_notification(self, data):
     #     try:
@@ -264,13 +271,13 @@ class SkipPlayer(xbmc.Player):
         self.notification_sent = True
 
     def onPlayBackStopped(self):
-        self.end()
+        self._end()
 
     def onPlayBackEnded(self):
-        self.end()
+        self._end()
 
     def onPlayBackError(self):
-        self.end()
+        self._end()
 
 
 class SkipMonitor(xbmc.Monitor):
